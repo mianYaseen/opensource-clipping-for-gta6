@@ -1,0 +1,2 @@
+# Paste YouTube gameplay URLs below (1 per line). Processed lines are removed automatically after upload.
+https://www.youtube.com/watch?v=QdBZY2fkU-0
