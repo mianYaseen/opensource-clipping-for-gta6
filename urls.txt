@@ -1,2 +1,6 @@
 # Paste YouTube gameplay URLs below (1 per line). Processed lines are removed automatically after upload.
-https://www.youtube.com/watch?v=QdBZY2fkU-0
+https://www.youtube.com/watch?v=38DSzmnF0U0&pp=ygUVZ3RhIDYgZ2FtZXBsYXkgdmlkZW9z
+https://www.youtube.com/watch?v=6E2cBXFCDyQ&pp=ygUVZ3RhIDYgZ2FtZXBsYXkgdmlkZW9z
+https://www.youtube.com/watch?v=8-DRGbQ1IXc&pp=ygUVZ3RhIDYgZ2FtZXBsYXkgdmlkZW9z
+https://www.youtube.com/watch?v=AS_amuFWKY0&pp=ygUVZ3RhIDYgZ2FtZXBsYXkgdmlkZW9z
+https://www.youtube.com/watch?v=GMZzFJsf844&pp=ygUVZ3RhIDYgZ2FtZXBsYXkgdmlkZW9z
