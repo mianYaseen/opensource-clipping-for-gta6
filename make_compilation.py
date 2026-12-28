@@ -106,6 +106,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
         scopes=["https://googleapis.com"],
     )
+
     youtube = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {
