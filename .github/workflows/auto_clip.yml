@@ -3,7 +3,7 @@ name: Auto GTA Compilation
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 14 * * *"
+    - cron: "0 14 * * *" # Runs daily at 6:00 PM Abu Dhabi time (14:00 UTC)
 
 permissions:
   contents: write
