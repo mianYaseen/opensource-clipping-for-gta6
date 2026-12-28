@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -78,7 +77,6 @@ async def tts_to_file(text: str, out_mp3: Path) -> None:
 
 
 def render_ranked_segment(clip_path: str, vo_mp3: Path, rank: int, out_mp4: Path) -> None:
-    # Normalize clip to 1920x1080 30fps, overlay rank badge, and mix voiceover over lowered game audio
     filter_complex = (
         f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
         f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
@@ -117,7 +115,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
             "categoryId": "20",  # Gaming
         },
         "status": {
-            "privacyStatus": "private",  # Change to "public" once tested
+            "privacyStatus": "private",
             "selfDeclaredMadeForKids": False,
         },
     }
@@ -136,7 +134,7 @@ def main():
         sys.exit(0)
 
     clips_per_url = max(2, 10 // len(urls) + 1)
-    run_cmd([
+    cmd = [
         sys.executable, "main.py",
         "--url", *urls,
         "--clips", str(clips_per_url),
@@ -144,7 +142,12 @@ def main():
         "--use-dlp-subs",
         "--no-broll",
         "--cleanup-source",
-    ])
+    ]
+    if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 10:
+        print("🍪 Using cookies.txt for YouTube authentication")
+        cmd += ["--cookies", "cookies.txt"]
+
+    run_cmd(cmd)
 
     clips = collect_clips()[:10]
     if not clips:
