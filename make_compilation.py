@@ -1,0 +1,180 @@
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import edge_tts
+from google import genai
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+URLS_FILE = Path("urls.txt")
+OUTPUT_DIR = Path("outputs")
+FINAL_VIDEO = Path("final_top10_compilation.mp4")
+VOICE = "en-US-AndrewNeural"  # Energetic gaming narrator voice
+
+
+def pop_urls(max_urls: int = 3) -> list[str]:
+    if not URLS_FILE.exists():
+        return []
+    lines = URLS_FILE.read_text(encoding="utf-8").splitlines()
+    picked, remaining = [], []
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and len(picked) < max_urls:
+            picked.append(s)
+        else:
+            remaining.append(line)
+    if picked:
+        URLS_FILE.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+    return picked
+
+
+def run_cmd(cmd: list[str]) -> None:
+    print("▶", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+
+
+def collect_clips() -> list[dict]:
+    clips = []
+    for mp4 in sorted(OUTPUT_DIR.rglob("*.mp4")):
+        if mp4.name == "video_asli.mp4" or "temp" in mp4.parts:
+            continue
+        clips.append({"path": str(mp4), "name": mp4.stem})
+    return clips
+
+
+def generate_countdown_script(clips: list[dict]) -> dict:
+    client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+    clip_list = "\n".join(f"- Index {i}: {c['name']}" for i, c in enumerate(clips))
+    prompt = f"""
+You are a hype gaming YouTuber creating a 'Top {len(clips)} Best Viral Gameplay Moments' countdown video (from #{len(clips)} down to #1).
+Here are the extracted clip filenames:
+{clip_list}
+
+Return ONLY valid JSON with:
+1. "youtube_title": Catchy clickable YouTube title (max 75 chars, include GTA 6 / Viral Moments).
+2. "youtube_description": Engaging 3-sentence description with timestamps and hashtags.
+3. "items": A list ordered from rank {len(clips)} down to 1, where each item has:
+   - "index": integer index from the list above
+   - "rank": integer ({len(clips)} down to 1)
+   - "voiceover": 1-2 short energetic sentences introducing the clip (e.g. "Coming in at number {len(clips)}, watch what happens when...")
+"""
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+    return json.loads(resp.text)
+
+
+async def tts_to_file(text: str, out_mp3: Path) -> None:
+    communicate = edge_tts.Communicate(text, VOICE, rate="+8%")
+    await communicate.save(str(out_mp3))
+
+
+def render_ranked_segment(clip_path: str, vo_mp3: Path, rank: int, out_mp4: Path) -> None:
+    # Normalize clip to 1920x1080 30fps, overlay rank badge, and mix voiceover over lowered game audio
+    filter_complex = (
+        f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
+        f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
+        f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
+        f"[0:a]volume=0.45[ga];"
+        f"[1:a]volume=1.35,apad[va];"
+        f"[ga][va]amix=inputs=2:duration=first:normalize=0[a]"
+    )
+    run_cmd([
+        "ffmpeg", "-y",
+        "-i", clip_path,
+        "-i", str(vo_mp3),
+        "-filter_complex", filter_complex,
+        "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "aac", "-b:a", "192k",
+        str(out_mp4),
+    ])
+
+
+def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
+    creds = Credentials(
+        token=None,
+        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+        token_uri="https://googleapis.com",
+        client_id=os.environ["YOUTUBE_CLIENT_ID"],
+        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+        scopes=["https://googleapis.com"],
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+    body = {
+        "snippet": {
+            "title": title[:95],
+            "description": description,
+            "tags": ["GTA 6", "Gaming", "Viral Moments", "Top 10", "Gameplay"],
+            "categoryId": "20",  # Gaming
+        },
+        "status": {
+            "privacyStatus": "private",  # Change to "public" once tested
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(video_path), chunksize=8 * 1024 * 1024, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _, response = req.next_chunk()
+    return response["id"]
+
+
+def main():
+    urls = pop_urls(max_urls=3)
+    if not urls:
+        print("No URLs left in urls.txt. Add YouTube gameplay URLs and re-run.")
+        sys.exit(0)
+
+    clips_per_url = max(2, 10 // len(urls) + 1)
+    run_cmd([
+        sys.executable, "main.py",
+        "--url", *urls,
+        "--clips", str(clips_per_url),
+        "--ratio", "16:9",
+        "--use-dlp-subs",
+        "--no-broll",
+        "--cleanup-source",
+    ])
+
+    clips = collect_clips()[:10]
+    if not clips:
+        raise RuntimeError("No clips were rendered by main.py!")
+
+    plan = generate_countdown_script(clips)
+    work = Path("compilation_work")
+    work.mkdir(exist_ok=True)
+
+    segments = []
+    for idx, item in enumerate(plan["items"]):
+        clip_info = clips[item["index"] % len(clips)]
+        vo_file = work / f"vo_{idx:02d}.mp3"
+        seg_file = work / f"seg_{idx:02d}.mp4"
+        asyncio.run(tts_to_file(item["voiceover"], vo_file))
+        render_ranked_segment(clip_info["path"], vo_file, item["rank"], seg_file)
+        segments.append(seg_file)
+
+    concat_list = work / "concat.txt"
+    concat_list.write_text("".join(f"file '{s.resolve().as_posix()}'\n" for s in segments), encoding="utf-8")
+    run_cmd([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", str(concat_list),
+        "-c", "copy",
+        str(FINAL_VIDEO),
+    ])
+
+    vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
+    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be{vid_id}")
+
+
+if __name__ == "__main__":
+    main()
