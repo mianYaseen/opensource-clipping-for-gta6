@@ -10,6 +10,7 @@ from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from groq import Groq
 
 URLS_FILE = Path("urls.txt")
 OUTPUT_DIR = Path("outputs")
@@ -48,7 +49,6 @@ def collect_clips() -> list[dict]:
 
 
 def generate_countdown_script(clips: list[dict]) -> dict:
-    client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
     clip_list = "\n".join(f"- Index {i}: {c['name']}" for i, c in enumerate(clips))
     prompt = f"""
 You are a hype gaming YouTuber creating a 'Top {len(clips)} Best Viral Gameplay Moments' countdown video (from #{len(clips)} down to #1).
@@ -63,12 +63,32 @@ Return ONLY valid JSON with:
    - "rank": integer ({len(clips)} down to 1)
    - "voiceover": 1-2 short energetic sentences introducing the clip (e.g. "Coming in at number {len(clips)}, watch what happens when...")
 """
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
-    return json.loads(resp.text)
+    # 1. Try Gemini first
+    if os.environ.get("GOOGLE_API_KEY"):
+        try:
+            print("🤖 Generating countdown script with Gemini...")
+            client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            )
+            return json.loads(resp.text)
+        except Exception as e:
+            print(f"⚠️ Gemini countdown failed ({e}), switching to Groq backup...")
+
+    # 2. Fallback to Groq
+    if os.environ.get("GROQ_API_KEY"):
+        print("⚡ Generating countdown script with Groq backup...")
+        gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
+        chat = gclient.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+        return json.loads(chat.choices[0].message.content)
+
+    raise RuntimeError("Both Gemini and Groq failed to generate the countdown script.")
 
 
 async def tts_to_file(text: str, out_mp3: Path) -> None:
@@ -106,14 +126,13 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
         scopes=["https://googleapis.com"],
     )
-
     youtube = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {
             "title": title[:95],
             "description": description,
             "tags": ["GTA 6", "Gaming", "Viral Moments", "Top 10", "Gameplay"],
-            "categoryId": "20",  # Gaming
+            "categoryId": "20",
         },
         "status": {
             "privacyStatus": "private",
@@ -128,13 +147,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     return response["id"]
 
 
-def main():
-    urls = pop_urls(max_urls=3)
-    if not urls:
-        print("No URLs left in urls.txt. Add YouTube gameplay URLs and re-run.")
-        sys.exit(0)
-
-    clips_per_url = max(2, 10 // len(urls) + 1)
+def run_clipper(urls: list[str], clips_per_url: int, provider_args: list[str]) -> list[dict]:
     cmd = [
         sys.executable, "main.py",
         "--url", *urls,
@@ -142,19 +155,46 @@ def main():
         "--ratio", "16:9",
         "--use-dlp-subs",
         "--whisper-model", "small",
-        "--gemini-model", "gemini-2.5-flash",
         "--no-broll",
         "--cleanup-source",
+        *provider_args,
     ]
     if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 10:
         print("🍪 Using cookies.txt for YouTube authentication")
         cmd += ["--yt-cookies", "cookies.txt"]
 
-    run_cmd(cmd)
+    try:
+        run_cmd(cmd)
+    except subprocess.CalledProcessError as e:
+        print(f"⚠️ main.py exited with status {e.returncode}")
+    return collect_clips()
 
-    clips = collect_clips()[:10]
+
+def main():
+    urls = pop_urls(max_urls=3)
+    if not urls:
+        print("No URLs left in urls.txt. Add YouTube gameplay URLs and re-run.")
+        sys.exit(0)
+
+    clips_per_url = max(2, 10 // len(urls) + 1)
+
+    # 1. Primary attempt: Gemini 2.5 Flash
+    clips = run_clipper(urls, clips_per_url, [
+        "--ai-provider", "gemini",
+        "--gemini-model", "gemini-2.5-flash",
+    ])
+
+    # 2. Backup attempt: Groq via LiteLLM if Gemini produced 0 clips
+    if not clips and os.environ.get("GROQ_API_KEY"):
+        print("⚡ Gemini produced 0 clips — retrying with Groq backup provider...")
+        clips = run_clipper(urls, clips_per_url, [
+            "--ai-provider", "litellm",
+            "--litellm-model", "groq/llama-3.3-70b-versatile",
+        ])
+
+    clips = clips[:10]
     if not clips:
-        raise RuntimeError("No clips were rendered by main.py!")
+        raise RuntimeError("No clips were rendered by either Gemini or Groq!")
 
     plan = generate_countdown_script(clips)
     work = Path("compilation_work")
