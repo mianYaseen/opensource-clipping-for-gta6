@@ -8,6 +8,7 @@ from pathlib import Path
 
 import edge_tts
 import requests
+from faster_whisper import WhisperModel
 from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -20,7 +21,7 @@ FINAL_VIDEO = Path("final_top10_compilation.mp4")
 VOICE = "en-US-AndrewNeural"
 
 
-def pop_urls(max_urls: int = 3) -> list[str]:
+def pop_urls(max_urls: int = 5) -> list[str]:
     if not URLS_FILE.exists():
         return []
     lines = URLS_FILE.read_text(encoding="utf-8").splitlines()
@@ -46,25 +47,46 @@ def _extract_json(text: str) -> dict:
     return json.loads(match.group(0) if match else text)
 
 
+def get_duration(video_path: Path) -> float:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)
+    ]).decode().strip()
+    return float(out or 180.0)
+
+
+def transcribe_video(video_path: Path, model: WhisperModel) -> str:
+    print(f"🎙️ Transcribing {video_path.name} with Whisper...")
+    segments, _ = model.transcribe(str(video_path), beam_size=1)
+    lines = []
+    for seg in segments:
+        lines.append(f"[{seg.start:.1f}s - {seg.end:.1f}s] {seg.text.strip()}")
+        if len(lines) >= 200:
+            break
+    return "\n".join(lines)
+
+
 def download_source_videos(urls: list[str]) -> list[dict]:
     WORK_DIR.mkdir(exist_ok=True)
+    whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
     sources = []
+
     for idx, url in enumerate(urls):
         out_tmpl = str(WORK_DIR / f"src_{idx}.%(ext)s")
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-            "--merge-output-format", "mp4",
-            "--write-info-json",
-            "--write-auto-subs",
-            "--sub-lang", "en",
-            "--sub-format", "vtt",
-            "-o", out_tmpl,
-            url,
-        ]
-        if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 10:
-            cmd += ["--cookies", "cookies.txt"]
+        is_gdrive = "https://google.com" in url
+
+        if is_gdrive:
+            cmd = ["yt-dlp", "--no-playlist", "-o", out_tmpl, url]
+        else:
+            cmd = [
+                "yt-dlp", "--no-playlist",
+                "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+                "--merge-output-format", "mp4",
+                "-o", out_tmpl,
+                url,
+            ]
+            if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 10:
+                cmd += ["--cookies", "cookies.txt"]
 
         try:
             run_cmd(cmd)
@@ -72,33 +94,20 @@ def download_source_videos(urls: list[str]) -> list[dict]:
             print(f"⚠️ Failed to download {url}: {e}")
             continue
 
-        mp4_path = WORK_DIR / f"src_{idx}.mp4"
-        info_path = WORK_DIR / f"src_{idx}.info.json"
-        vtt_path = WORK_DIR / f"src_{idx}.en.vtt"
-
-        if not mp4_path.exists():
+        downloaded = sorted(WORK_DIR.glob(f"src_{idx}.*"))
+        video_files = [f for f in downloaded if f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
+        if not video_files:
             continue
 
-        info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
-        duration = float(info.get("duration") or 180)
-        title = info.get("title", f"Gameplay Video {idx + 1}")
-        heatmap = info.get("heatmap") or []
-        transcript = ""
-        if vtt_path.exists():
-            raw_vtt = vtt_path.read_text(encoding="utf-8", errors="ignore")
-            lines = [
-                re.sub(r"<[^>]+>", "", ln).strip()
-                for ln in raw_vtt.splitlines()
-                if ln.strip() and not ln.startswith(("WEBVTT", "Kind:", "Language:"))
-            ]
-            transcript = "\n".join(lines[:350])
+        video_file = video_files[0]
+        duration = get_duration(video_file)
+        transcript = transcribe_video(video_file, whisper)
 
         sources.append({
             "index": idx,
-            "path": str(mp4_path),
-            "title": title,
+            "path": str(video_file),
+            "title": video_file.stem,
             "duration": duration,
-            "heatmap": heatmap[:25],
             "transcript": transcript,
         })
     return sources
@@ -163,18 +172,18 @@ def plan_top_10(sources: list[dict]) -> dict:
     summary_blocks = []
     for s in sources:
         summary_blocks.append(
-            f"Source {s['index']}: '{s['title']}' (Duration: {s['duration']:.0f}s)\n"
-            f"Most Replayed Heatmap: {json.dumps(s['heatmap'][:10])}\n"
-            f"Transcript/Timestamps:\n{s['transcript'][:2500]}"
+            f"Source {s['index']}: '{s['title']}' (Total Duration: {s['duration']:.0f}s)\n"
+            f"Transcript with Timestamps:\n{s['transcript'][:2200]}"
         )
 
     prompt = f"""
 You are a hype gaming YouTuber creating a 'Top 10 Best Viral GTA 6 Gameplay Moments' compilation (counting down from #10 to #1).
-Below are {len(sources)} source gameplay videos with their duration, YouTube replay heatmap, and captions:
+Below are {len(sources)} source gameplay videos with their total duration and timestamped transcripts:
 
 {chr(10).join(summary_blocks)}
 
-Pick 10 exciting, non-overlapping highlight clips across these source videos (each clip must be 12 to 22 seconds long, and start_sec + duration_sec must be less than the source video's duration).
+Pick 10 exciting, non-overlapping highlight clips spread evenly across all {len(sources)} source videos (each clip must be 12 to 20 seconds long, and start_sec + duration_sec must be less than that source video's total duration).
+If a video has no spoken words, pick evenly spaced action moments across its duration.
 Return ONLY valid JSON with:
 1. "youtube_title": Catchy clickable YouTube title (max 75 chars, include GTA 6 / Top 10 Viral Moments).
 2. "youtube_description": Engaging 3-sentence description with hashtags (#GTA6 #Gaming #Top10).
@@ -249,17 +258,17 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
 
 
 def main():
-    urls = pop_urls(max_urls=3)
+    urls = pop_urls(max_urls=5)
     if not urls:
-        print("No URLs left in urls.txt. Add YouTube gameplay URLs and re-run.")
+        print("No URLs left in urls.txt. Add Google Drive or YouTube URLs and re-run.")
         sys.exit(0)
 
     sources = download_source_videos(urls)
     if not sources:
-        raise RuntimeError("Could not download any source videos. Check YOUTUBE_COOKIES.")
+        raise RuntimeError("Could not download any source videos.")
 
     plan = plan_top_10(sources)
-    segments = []
+        segments = []
     for idx, item in enumerate(plan["items"]):
         src = sources[int(item.get("source_index", 0)) % len(sources)]
         dur = max(10.0, min(22.0, float(item.get("duration_sec", 15.0))))
@@ -285,7 +294,5 @@ def main():
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
     print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be/{vid_id}")
 
-
 if __name__ == "__main__":
     main()
-
