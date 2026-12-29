@@ -146,7 +146,7 @@ def main():
     ]
     if Path("cookies.txt").exists() and Path("cookies.txt").stat().st_size > 10:
         print("🍪 Using cookies.txt for YouTube authentication")
-        cmd += ["--cookies", "cookies.txt"]
+        cmd += ["--yt-cookies", "cookies.txt"]
 
     run_cmd(cmd)
 
