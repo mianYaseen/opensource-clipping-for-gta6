@@ -21,6 +21,7 @@ URLS_FILE = Path("urls.txt")
 WORK_DIR = Path("compilation_work")
 FINAL_VIDEO = Path("final_top10_compilation.mp4")
 
+
 def pop_urls(max_urls: int = 5) -> list[str]:
     if not URLS_FILE.exists():
         return []
@@ -36,13 +37,18 @@ def pop_urls(max_urls: int = 5) -> list[str]:
         URLS_FILE.write_text("\n".join(remaining) + "\n", encoding="utf-8")
     return picked
 
+
 def run_cmd(cmd: list[str]) -> None:
     print("▶", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
+
 def _extract_json(text: str) -> dict:
     match = re.search(r"\{.*\}", text, re.DOTALL)
-    return json.loads(match.group(0) if match else text)
+    if not match:
+        raise ValueError(f"No JSON object found in AI response: {text[:300]}")
+    return json.loads(match.group(0))
+
 
 def get_duration(video_path: Path) -> float:
     out = subprocess.check_output([
@@ -50,6 +56,7 @@ def get_duration(video_path: Path) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)
     ]).decode().strip()
     return float(out or 180.0)
+
 
 def transcribe_video(video_path: Path, model: WhisperModel) -> str:
     print(f"🎙️ Transcribing {video_path.name} with Whisper...")
@@ -61,6 +68,7 @@ def transcribe_video(video_path: Path, model: WhisperModel) -> str:
             break
     return "\n".join(lines)
 
+
 def download_source_videos(urls: list[str]) -> list[dict]:
     WORK_DIR.mkdir(exist_ok=True)
     whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
@@ -68,7 +76,7 @@ def download_source_videos(urls: list[str]) -> list[dict]:
 
     for idx, url in enumerate(urls):
         out_tmpl = str(WORK_DIR / f"src_{idx}.%(ext)s")
-        is_gdrive = "https://google.com" in url
+        is_gdrive = "drive.google.com" in url or "https://google.com" in url
 
         if is_gdrive:
             cmd = ["yt-dlp", "--no-playlist", "-o", out_tmpl, url]
@@ -107,10 +115,15 @@ def download_source_videos(urls: list[str]) -> list[dict]:
         })
     return sources
 
+
 def ask_ai_json(prompt: str) -> dict:
-    # 1. Groq (openai/gpt-oss-120b worked great in your last run!)
+    # 1. Groq
     if os.environ.get("GROQ_API_KEY"):
-        for groq_model in ["openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"]:
+        for groq_model in [
+            "openai/gpt-oss-120b",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "llama-3.1-8b-instant",
+        ]:
             try:
                 print(f"⚡ Selecting viral moments & writing countdown with Groq ({groq_model})...")
                 gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
@@ -124,13 +137,13 @@ def ask_ai_json(prompt: str) -> dict:
             except Exception as e:
                 print(f"⚠️ Groq {groq_model} failed ({e}), trying next...")
 
-    # 2. Cloudflare Workers AI backup
+    # 2. Cloudflare Workers AI
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if cf_account and cf_token:
         try:
             print("☁️ Selecting viral moments & writing countdown with Cloudflare AI...")
-            cf_url = "https://cloudflare.com" + cf_account + "/ai/run/@cf/meta/llama-3.1-8b-instruct"
+            cf_url = f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/run/@cf/meta/llama-3.1-8b-instruct"
             r = requests.post(
                 cf_url,
                 headers={"Authorization": f"Bearer {cf_token}"},
@@ -147,7 +160,7 @@ def ask_ai_json(prompt: str) -> dict:
         except Exception as e:
             print(f"⚠️ Cloudflare failed ({e}), trying Gemini...")
 
-    # 3. Gemini backup
+    # 3. Gemini
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if api_key:
         print("🤖 Selecting viral moments & writing countdown with Gemini...")
@@ -159,7 +172,8 @@ def ask_ai_json(prompt: str) -> dict:
         )
         return _extract_json(resp.text)
 
-    raise RuntimeError("All AI providers (Groq, Cloudflare, Gemini) failed!")
+    raise RuntimeError("All AI providers (Groq, Cloudflare, Gemini) failed or no keys set!")
+
 
 def plan_top_10(sources: list[dict]) -> dict:
     summary_blocks = []
@@ -189,12 +203,13 @@ Return ONLY valid JSON with:
 """
     return ask_ai_json(prompt)
 
+
 async def _edge_tts_once(text: str, voice: str, out_mp3: Path) -> None:
     communicate = edge_tts.Communicate(text, voice, rate="+8%")
     await communicate.save(str(out_mp3))
 
+
 def make_voiceover(text: str, out_mp3: Path) -> None:
-    # 1. Try Edge TTS with retries across different voices
     voices = ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural"]
     for attempt in range(3):
         try:
@@ -205,20 +220,47 @@ def make_voiceover(text: str, out_mp3: Path) -> None:
             print(f"⚠️ Edge TTS attempt {attempt + 1} failed ({e}), retrying...")
             time.sleep(2 + attempt * 2)
 
-    # 2. Automatic fallback to Google TTS (gTTS) if Microsoft blocks GitHub's IP
     print("🔄 Switching to gTTS fallback voiceover...")
     tts = gTTS(text=text, lang="en", slow=False)
     tts.save(str(out_mp3))
 
-def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp3: Path, rank: int, out_mp4: Path) -> None:
-    filter_complex = (
-        f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
-        f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
-        f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
-        f"[0:a]volume=0.45[ga];"
-        f"[1:a]volume=1.35,apad[va];"
-        f"[ga][va]amix=inputs=2:duration=first:normalize=0[a]"
-    )
+
+def render_ranked_segment(
+    src_path: str,
+    start_sec: float,
+    dur_sec: float,
+    vo_mp3: Path,
+    rank: int,
+    out_mp4: Path,
+) -> None:
+    # Check if the source video actually has an audio stream
+    has_audio = False
+    try:
+        probe = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a",
+            "-show_entries", "stream=codec_type", "-of", "csv=p=0", src_path
+        ]).decode().strip()
+        has_audio = bool(probe)
+    except Exception:
+        has_audio = False
+
+    if has_audio:
+        filter_complex = (
+            f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
+            f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
+            f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
+            f"[0:a]volume=0.45[ga];"
+            f"[1:a]volume=1.35,apad[va];"
+            f"[ga][va]amix=inputs=2:duration=first:normalize=0[a]"
+        )
+    else:
+        filter_complex = (
+            f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
+            f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
+            f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
+            f"[1:a]volume=1.35,apad[a]"
+        )
+
     run_cmd([
         "ffmpeg", "-y",
         "-ss", f"{start_sec:.2f}",
@@ -232,10 +274,10 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
         str(out_mp4),
     ])
 
-def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
-    token_url = "https://" + "https://googleapis.com"
-    scope_url = "https://" + "https://googleapis.com"
 
+def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
+    token_url = "https://oauth2.googleapis.com/token"
+    scope_url = "https://www.googleapis.com/auth/youtube.upload"
 
     creds = Credentials(
         token=None,
@@ -248,9 +290,8 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     youtube = build("youtube", "v3", credentials=creds)
     body = {
         "snippet": {
-
             "title": title[:95],
-            "description": description,
+            "description": description[:4900],
             "tags": ["GTA 6", "Gaming", "Viral Moments", "Top 10", "Gameplay"],
             "categoryId": "20",
         },
@@ -293,7 +334,10 @@ def main():
         segments.append(seg_file)
 
     concat_list = WORK_DIR / "concat.txt"
-    concat_list.write_text("".join(f"file '{s.resolve().as_posix()}'\n" for s in segments), encoding="utf-8")
+    concat_list.write_text(
+        "".join(f"file '{s.resolve().as_posix()}'\n" for s in segments),
+        encoding="utf-8",
+    )
     run_cmd([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
         "-i", str(concat_list),
@@ -302,7 +346,7 @@ def main():
     ])
 
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
-    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be{vid_id}")
+    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be/{vid_id}")
 
 
 if __name__ == "__main__":
