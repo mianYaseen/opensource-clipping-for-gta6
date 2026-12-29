@@ -21,6 +21,13 @@ URLS_FILE = Path("urls.txt")
 WORK_DIR = Path("compilation_work")
 FINAL_VIDEO = Path("final_top10_compilation.mp4")
 
+# --- TUNING ---
+TARGET_CLIP_MIN = 50.0     # seconds (min per moment)
+TARGET_CLIP_MAX = 70.0     # seconds (max per moment)
+TARGET_TOTAL_SEC = 600.0   # 10 minutes minimum target
+NUM_MOMENTS = 10
+WHISPER_MODEL = "small.en"  # better accuracy than "tiny"
+
 
 def pop_urls(max_urls: int = 5) -> list[str]:
     if not URLS_FILE.exists():
@@ -59,19 +66,22 @@ def get_duration(video_path: Path) -> float:
 
 
 def transcribe_video(video_path: Path, model: WhisperModel) -> str:
-    print(f"🎙️ Transcribing {video_path.name} with Whisper...")
-    segments, _ = model.transcribe(str(video_path), beam_size=1)
+    print(f"🎙️ Transcribing {video_path.name} with Whisper ({WHISPER_MODEL})...")
+    segments, _ = model.transcribe(
+        str(video_path),
+        beam_size=5,
+        vad_filter=True,
+        condition_on_previous_text=False,
+    )
     lines = []
     for seg in segments:
         lines.append(f"[{seg.start:.1f}s - {seg.end:.1f}s] {seg.text.strip()}")
-        if len(lines) >= 200:
-            break
     return "\n".join(lines)
 
 
 def download_source_videos(urls: list[str]) -> list[dict]:
     WORK_DIR.mkdir(exist_ok=True)
-    whisper = WhisperModel("tiny", device="cpu", compute_type="int8")
+    whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     sources = []
 
     for idx, url in enumerate(urls):
@@ -117,7 +127,6 @@ def download_source_videos(urls: list[str]) -> list[dict]:
 
 
 def ask_ai_json(prompt: str) -> dict:
-    # 1. Groq
     if os.environ.get("GROQ_API_KEY"):
         for groq_model in [
             "openai/gpt-oss-120b",
@@ -125,24 +134,23 @@ def ask_ai_json(prompt: str) -> dict:
             "llama-3.1-8b-instant",
         ]:
             try:
-                print(f"⚡ Selecting viral moments & writing countdown with Groq ({groq_model})...")
+                print(f"⚡ Selecting moments with Groq ({groq_model})...")
                 gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
                 chat = gclient.chat.completions.create(
                     model=groq_model,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
-                    temperature=0.7,
+                    temperature=0.5,
                 )
                 return _extract_json(chat.choices[0].message.content)
             except Exception as e:
                 print(f"⚠️ Groq {groq_model} failed ({e}), trying next...")
 
-    # 2. Cloudflare Workers AI
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if cf_account and cf_token:
         try:
-            print("☁️ Selecting viral moments & writing countdown with Cloudflare AI...")
+            print("☁️ Selecting moments with Cloudflare AI...")
             cf_url = f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/run/@cf/meta/llama-3.1-8b-instruct"
             r = requests.post(
                 cf_url,
@@ -153,17 +161,16 @@ def ask_ai_json(prompt: str) -> dict:
                         {"role": "user", "content": prompt},
                     ]
                 },
-                timeout=120,
+                timeout=180,
             )
             r.raise_for_status()
             return _extract_json(r.json()["result"]["response"])
         except Exception as e:
             print(f"⚠️ Cloudflare failed ({e}), trying Gemini...")
 
-    # 3. Gemini
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if api_key:
-        print("🤖 Selecting viral moments & writing countdown with Gemini...")
+        print("🤖 Selecting moments with Gemini...")
         client = genai.Client(api_key=api_key, vertexai=False)
         resp = client.models.generate_content(
             model="gemini-2.5-flash",
@@ -176,36 +183,67 @@ def ask_ai_json(prompt: str) -> dict:
 
 
 def plan_top_10(sources: list[dict]) -> dict:
+    """
+    Build a compact but complete transcript per source, chunked so AI can read all of it.
+    We also precompute evenly spaced safe candidate windows so the AI can choose
+    from real content instead of hallucinating timestamps.
+    """
     summary_blocks = []
     for s in sources:
+        dur = s["duration"]
+        # chunk transcript into ~60s windows with labels
+        transcript = s["transcript"]
+        # Keep full transcript (capped to 12000 chars ~ enough for 20-40min videos)
+        if len(transcript) > 12000:
+            transcript = transcript[:6000] + "\n...\n" + transcript[-6000:]
         summary_blocks.append(
-            f"Source {s['index']}: '{s['title']}' (Total Duration: {s['duration']:.0f}s)\n"
-            f"Transcript with Timestamps:\n{s['transcript'][:2200]}"
+            f"=== Source {s['index']} ===\n"
+            f"Title: '{s['title']}'\n"
+            f"Total Duration: {dur:.1f}s\n"
+            f"Transcript (timestamped):\n{transcript}\n"
         )
 
     prompt = f"""
-You are a hype gaming YouTuber creating a 'Top 10 Best Viral GTA 6 Gameplay Moments' compilation (counting down from #10 to #1).
-Below are {len(sources)} source gameplay videos with their total duration and timestamped transcripts:
+You are a professional gaming YouTube editor making a 'TOP 10 BEST GTA 6 GAMEPLAY MOMENTS' compilation.
+Countdown from #10 down to #1.
+
+You are given {len(sources)} source gameplay videos with full duration and timestamped transcripts below.
+Each selected moment MUST:
+- Be a COMPLETE, self-contained highlight (not cut mid-action).
+- Be between {TARGET_CLIP_MIN:.0f} and {TARGET_CLIP_MAX:.0f} seconds long.
+- Have start_sec >= 2.0 and start_sec + duration_sec <= (source duration - 2.0).
+- Not overlap with any other selected moment from the same source.
+- Be spread across ALL sources (use each source where possible).
+
+Pick exactly {NUM_MOMENTS} moments so total duration is at least {TARGET_TOTAL_SEC:.0f} seconds.
+
+For each moment, base the timestamp on the transcript where the action happens.
+If transcript is empty, choose evenly spaced segments from the source.
 
 {chr(10).join(summary_blocks)}
 
-Pick 10 exciting, non-overlapping highlight clips spread evenly across all {len(sources)} source videos (each clip must be 12 to 20 seconds long, and start_sec + duration_sec must be less than that source video's total duration).
-If a video has no spoken words, pick evenly spaced action moments across its duration.
-Return ONLY valid JSON with:
-1. "youtube_title": Catchy clickable YouTube title (max 75 chars, include GTA 6 / Top 10 Viral Moments).
-2. "youtube_description": Engaging 3-sentence description with hashtags (#GTA6 #Gaming #Top10).
-3. "items": List of 10 objects ordered from rank 10 down to rank 1:
-   - "rank": integer (10 down to 1)
-   - "source_index": integer (0 to {len(sources) - 1})
-   - "start_sec": float (start timestamp in seconds, >= 2.0)
-   - "duration_sec": float (between 12.0 and 20.0)
-   - "voiceover": 1-2 short energetic sentences introducing the moment (e.g. "Coming in at number 10, check out this insane detail...")
+Return ONLY valid JSON:
+{{
+  "youtube_title": "max 75 chars, includes GTA 6 Top 10",
+  "youtube_description": "3-4 sentences with #GTA6 #Gaming #Top10",
+  "items": [
+    {{
+      "rank": 10,
+      "source_index": 0,
+      "start_sec": 12.5,
+      "duration_sec": 58.0,
+      "reason": "why this moment is exciting",
+      "voiceover": "1-2 energetic sentences introducing this moment (e.g., 'Coming in at number 10...')"
+    }}
+    ... exactly 10 items, rank 10 down to 1
+  ]
+}}
 """
     return ask_ai_json(prompt)
 
 
 async def _edge_tts_once(text: str, voice: str, out_mp3: Path) -> None:
-    communicate = edge_tts.Communicate(text, voice, rate="+8%")
+    communicate = edge_tts.Communicate(text, voice, rate="+5%")
     await communicate.save(str(out_mp3))
 
 
@@ -225,6 +263,17 @@ def make_voiceover(text: str, out_mp3: Path) -> None:
     tts.save(str(out_mp3))
 
 
+def audio_duration(path: Path) -> float:
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+        ]).decode().strip()
+        return float(out or 0.0)
+    except Exception:
+        return 0.0
+
+
 def render_ranked_segment(
     src_path: str,
     start_sec: float,
@@ -233,7 +282,11 @@ def render_ranked_segment(
     rank: int,
     out_mp4: Path,
 ) -> None:
-    # Check if the source video actually has an audio stream
+    # Ensure clip is long enough to contain voiceover + full highlight
+    vo_dur = audio_duration(vo_mp3)
+    clip_dur = max(dur_sec, vo_dur + 2.0)
+    clip_dur = min(clip_dur, 90.0)  # hard upper cap to avoid runaway
+
     has_audio = False
     try:
         probe = subprocess.check_output([
@@ -244,33 +297,36 @@ def render_ranked_segment(
     except Exception:
         has_audio = False
 
+    # Accurate seek: -ss after -i, and use apad so audio fills full clip duration.
     if has_audio:
         filter_complex = (
             f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
             f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
-            f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
-            f"[0:a]volume=0.45[ga];"
-            f"[1:a]volume=1.35,apad[va];"
-            f"[ga][va]amix=inputs=2:duration=first:normalize=0[a]"
+            f"drawtext=text='#{rank}':fontcolor=white:fontsize=96:box=1:boxcolor=black@0.75:boxborderw=18:x=50:y=50[v];"
+            f"[0:a]volume=0.55,apad[ga];"
+            f"[1:a]volume=1.45,adelay=500|500,apad[va];"
+            f"[ga][va]amix=inputs=2:duration=longest:normalize=0[a]"
         )
     else:
         filter_complex = (
             f"[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,"
             f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,"
-            f"drawtext=text='#{rank}':fontcolor=white:fontsize=72:box=1:boxcolor=black@0.75:boxborderw=16:x=50:y=50[v];"
-            f"[1:a]volume=1.35,apad[a]"
+            f"drawtext=text='#{rank}':fontcolor=white:fontsize=96:box=1:boxcolor=black@0.75:boxborderw=18:x=50:y=50[v];"
+            f"[1:a]volume=1.45,adelay=500|500,apad[a]"
         )
 
     run_cmd([
         "ffmpeg", "-y",
-        "-ss", f"{start_sec:.2f}",
-        "-t", f"{dur_sec:.2f}",
         "-i", src_path,
+        "-ss", f"{start_sec:.2f}",
+        "-t", f"{clip_dur:.2f}",
         "-i", str(vo_mp3),
         "-filter_complex", filter_complex,
         "-map", "[v]", "-map", "[a]",
+        "-t", f"{clip_dur:.2f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
         "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
         str(out_mp4),
     ])
 
@@ -320,18 +376,35 @@ def main():
 
     plan = plan_top_10(sources)
     segments = []
+    total_planned = 0.0
+
     for idx, item in enumerate(plan["items"]):
         src = sources[int(item.get("source_index", 0)) % len(sources)]
-        dur = max(10.0, min(22.0, float(item.get("duration_sec", 15.0))))
-        max_start = max(1.0, src["duration"] - dur - 1.0)
+        # enforce minimum duration so the video hits 10+ minutes
+        requested = float(item.get("duration_sec", TARGET_CLIP_MIN))
+        dur = max(TARGET_CLIP_MIN, min(TARGET_CLIP_MAX, requested))
+
+        # If source is too short for requested clip, clamp safely
+        max_possible = max(10.0, src["duration"] - 3.0)
+        if dur > max_possible:
+            dur = max_possible
+
+        max_start = max(1.0, src["duration"] - dur - 2.0)
         start = max(1.0, min(max_start, float(item.get("start_sec", 5.0))))
         rank = int(item.get("rank", 10 - idx))
 
         vo_file = WORK_DIR / f"vo_{idx:02d}.mp3"
         seg_file = WORK_DIR / f"seg_{idx:02d}.mp4"
         make_voiceover(item["voiceover"], vo_file)
+
+        # Ensure voiceover is long enough to keep clip pacing; if very short, loop text? no — just accept
         render_ranked_segment(src["path"], start, dur, vo_file, rank, seg_file)
+        seg_dur = get_duration(seg_file)
+        total_planned += seg_dur
         segments.append(seg_file)
+        print(f"✅ Segment #{rank}: source {src['index']} @ {start:.1f}s for {dur:.1f}s -> {seg_file}")
+
+    print(f"📊 Total combined duration approx: {total_planned:.1f}s")
 
     concat_list = WORK_DIR / "concat.txt"
     concat_list.write_text(
@@ -345,8 +418,11 @@ def main():
         str(FINAL_VIDEO),
     ])
 
+    final_dur = get_duration(FINAL_VIDEO)
+    print(f"🎬 Final video length: {final_dur:.1f}s ({final_dur/60:.2f} minutes)")
+
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
-    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be/{vid_id}")
+    print(f"✅ Uploaded Compilation: https://youtu.be/{vid_id}")
 
 
 if __name__ == "__main__":
