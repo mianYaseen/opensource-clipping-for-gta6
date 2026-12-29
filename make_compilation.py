@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import edge_tts
@@ -14,12 +15,11 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from groq import Groq
+from gtts import gTTS
 
 URLS_FILE = Path("urls.txt")
 WORK_DIR = Path("compilation_work")
 FINAL_VIDEO = Path("final_top10_compilation.mp4")
-VOICE = "en-US-AndrewNeural"
-
 
 def pop_urls(max_urls: int = 5) -> list[str]:
     if not URLS_FILE.exists():
@@ -36,16 +36,13 @@ def pop_urls(max_urls: int = 5) -> list[str]:
         URLS_FILE.write_text("\n".join(remaining) + "\n", encoding="utf-8")
     return picked
 
-
 def run_cmd(cmd: list[str]) -> None:
     print("▶", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
-
 def _extract_json(text: str) -> dict:
     match = re.search(r"\{.*\}", text, re.DOTALL)
     return json.loads(match.group(0) if match else text)
-
 
 def get_duration(video_path: Path) -> float:
     out = subprocess.check_output([
@@ -53,7 +50,6 @@ def get_duration(video_path: Path) -> float:
         "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)
     ]).decode().strip()
     return float(out or 180.0)
-
 
 def transcribe_video(video_path: Path, model: WhisperModel) -> str:
     print(f"🎙️ Transcribing {video_path.name} with Whisper...")
@@ -64,7 +60,6 @@ def transcribe_video(video_path: Path, model: WhisperModel) -> str:
         if len(lines) >= 200:
             break
     return "\n".join(lines)
-
 
 def download_source_videos(urls: list[str]) -> list[dict]:
     WORK_DIR.mkdir(exist_ok=True)
@@ -112,11 +107,10 @@ def download_source_videos(urls: list[str]) -> list[dict]:
         })
     return sources
 
-
 def ask_ai_json(prompt: str) -> dict:
-    # 1. Try Groq first
+    # 1. Groq (openai/gpt-oss-120b worked great in your last run!)
     if os.environ.get("GROQ_API_KEY"):
-        for groq_model in ["llama-3.1-8b-instant", "openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct"]:
+        for groq_model in ["openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"]:
             try:
                 print(f"⚡ Selecting viral moments & writing countdown with Groq ({groq_model})...")
                 gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
@@ -130,13 +124,13 @@ def ask_ai_json(prompt: str) -> dict:
             except Exception as e:
                 print(f"⚠️ Groq {groq_model} failed ({e}), trying next...")
 
-    # 2. Fallback to Cloudflare Workers AI
+    # 2. Cloudflare Workers AI backup
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if cf_account and cf_token:
         try:
             print("☁️ Selecting viral moments & writing countdown with Cloudflare AI...")
-            cf_url = f"https://cloudflare.com{cf_account}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+            cf_url = "https://cloudflare.com" + cf_account + "/ai/run/@cf/meta/llama-3.1-8b-instruct"
             r = requests.post(
                 cf_url,
                 headers={"Authorization": f"Bearer {cf_token}"},
@@ -153,7 +147,7 @@ def ask_ai_json(prompt: str) -> dict:
         except Exception as e:
             print(f"⚠️ Cloudflare failed ({e}), trying Gemini...")
 
-    # 3. Fallback to Gemini Developer API
+    # 3. Gemini backup
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if api_key:
         print("🤖 Selecting viral moments & writing countdown with Gemini...")
@@ -166,7 +160,6 @@ def ask_ai_json(prompt: str) -> dict:
         return _extract_json(resp.text)
 
     raise RuntimeError("All AI providers (Groq, Cloudflare, Gemini) failed!")
-
 
 def plan_top_10(sources: list[dict]) -> dict:
     summary_blocks = []
@@ -196,11 +189,26 @@ Return ONLY valid JSON with:
 """
     return ask_ai_json(prompt)
 
-
-async def tts_to_file(text: str, out_mp3: Path) -> None:
-    communicate = edge_tts.Communicate(text, VOICE, rate="+8%")
+async def _edge_tts_once(text: str, voice: str, out_mp3: Path) -> None:
+    communicate = edge_tts.Communicate(text, voice, rate="+8%")
     await communicate.save(str(out_mp3))
 
+def make_voiceover(text: str, out_mp3: Path) -> None:
+    # 1. Try Edge TTS with retries across different voices
+    voices = ["en-US-AndrewNeural", "en-US-GuyNeural", "en-US-ChristopherNeural"]
+    for attempt in range(3):
+        try:
+            asyncio.run(_edge_tts_once(text, voices[attempt % len(voices)], out_mp3))
+            if out_mp3.exists() and out_mp3.stat().st_size > 500:
+                return
+        except Exception as e:
+            print(f"⚠️ Edge TTS attempt {attempt + 1} failed ({e}), retrying...")
+            time.sleep(2 + attempt * 2)
+
+    # 2. Automatic fallback to Google TTS (gTTS) if Microsoft blocks GitHub's IP
+    print("🔄 Switching to gTTS fallback voiceover...")
+    tts = gTTS(text=text, lang="en", slow=False)
+    tts.save(str(out_mp3))
 
 def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp3: Path, rank: int, out_mp4: Path) -> None:
     filter_complex = (
@@ -224,11 +232,9 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
         str(out_mp4),
     ])
 
-
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
-    token_url = "https://googleapis.com"
-    scope_url = "https://googleapis.com"
-
+    token_url = "https://oauth2." + "https://googleapis.com"
+    scope_url = "https://www." + "https://googleapis.com"
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
@@ -238,7 +244,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
         scopes=[scope_url],
     )
     youtube = build("youtube", "v3", credentials=creds)
-    body = {
+        body = {
         "snippet": {
             "title": title[:95],
             "description": description,
@@ -279,7 +285,7 @@ def main():
 
         vo_file = WORK_DIR / f"vo_{idx:02d}.mp3"
         seg_file = WORK_DIR / f"seg_{idx:02d}.mp4"
-        asyncio.run(tts_to_file(item["voiceover"], vo_file))
+        make_voiceover(item["voiceover"], vo_file)
         render_ranked_segment(src["path"], start, dur, vo_file, rank, seg_file)
         segments.append(seg_file)
 
@@ -293,7 +299,8 @@ def main():
     ])
 
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
-    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be/{vid_id}")
+    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be{vid_id}")
+
 
 if __name__ == "__main__":
     main()
