@@ -268,7 +268,7 @@ def main():
         raise RuntimeError("Could not download any source videos.")
 
     plan = plan_top_10(sources)
-        segments = []
+    segments = []
     for idx, item in enumerate(plan["items"]):
         src = sources[int(item.get("source_index", 0)) % len(sources)]
         dur = max(10.0, min(22.0, float(item.get("duration_sec", 15.0))))
