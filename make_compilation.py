@@ -17,7 +17,7 @@ from groq import Groq
 URLS_FILE = Path("urls.txt")
 WORK_DIR = Path("compilation_work")
 FINAL_VIDEO = Path("final_top10_compilation.mp4")
-VOICE = "en-US-AndrewNeural"  # Energetic gaming narrator voice
+VOICE = "en-US-AndrewNeural"
 
 
 def pop_urls(max_urls: int = 3) -> list[str]:
@@ -105,7 +105,6 @@ def download_source_videos(urls: list[str]) -> list[dict]:
 
 
 def ask_ai_json(prompt: str) -> dict:
-    # 1. Try Groq first (fast, free, supports JSON mode cleanly)
     if os.environ.get("GROQ_API_KEY"):
         try:
             print("⚡ Selecting viral moments & writing countdown with Groq...")
@@ -120,13 +119,16 @@ def ask_ai_json(prompt: str) -> dict:
         except Exception as e:
             print(f"⚠️ Groq failed ({e}), trying Cloudflare Workers AI...")
 
-    # 2. Fallback to Cloudflare Workers AI
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if cf_account and cf_token:
         try:
             print("☁️ Selecting viral moments & writing countdown with Cloudflare AI...")
-            cf_url = "https://cloudflare.com" + cf_account + "/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+            cf_url = (
+                "https://cloudflare.com"
+                + cf_account
+                + "/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+            )
             r = requests.post(
                 cf_url,
                 headers={"Authorization": f"Bearer {cf_token}"},
@@ -143,7 +145,6 @@ def ask_ai_json(prompt: str) -> dict:
         except Exception as e:
             print(f"⚠️ Cloudflare failed ({e}), trying Gemini...")
 
-    # 3. Fallback to Gemini
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if api_key:
         print("🤖 Selecting viral moments & writing countdown with Gemini...")
@@ -216,13 +217,15 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
 
 
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
+    token_url = "https://oauth2." + "https://googleapis.com"
+    scope_url = "https://www." + "https://googleapis.com"
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
-        token_uri="https://googleapis.com",
+        token_uri=token_url,
         client_id=os.environ["YOUTUBE_CLIENT_ID"],
         client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
-        scopes=["https://googleapis.com"],
+        scopes=[scope_url],
     )
     youtube = build("youtube", "v3", credentials=creds)
     body = {
@@ -257,7 +260,7 @@ def main():
 
     plan = plan_top_10(sources)
     segments = []
-        for idx, item in enumerate(plan["items"]):
+    for idx, item in enumerate(plan["items"]):
         src = sources[int(item.get("source_index", 0)) % len(sources)]
         dur = max(10.0, min(22.0, float(item.get("duration_sec", 15.0))))
         max_start = max(1.0, src["duration"] - dur - 1.0)
@@ -280,8 +283,9 @@ def main():
     ])
 
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
-    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be{vid_id}")
+    print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be/{vid_id}")
 
 
 if __name__ == "__main__":
     main()
+
