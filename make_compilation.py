@@ -19,7 +19,6 @@ OUTPUT_DIR = Path("outputs")
 FINAL_VIDEO = Path("final_top10_compilation.mp4")
 VOICE = "en-US-AndrewNeural"  # Energetic gaming narrator voice
 
-
 def pop_urls(max_urls: int = 3) -> list[str]:
     if not URLS_FILE.exists():
         return []
@@ -35,11 +34,9 @@ def pop_urls(max_urls: int = 3) -> list[str]:
         URLS_FILE.write_text("\n".join(remaining) + "\n", encoding="utf-8")
     return picked
 
-
 def run_cmd(cmd: list[str]) -> None:
     print("▶", " ".join(cmd))
     subprocess.run(cmd, check=True)
-
 
 def collect_clips() -> list[dict]:
     clips = []
@@ -49,11 +46,9 @@ def collect_clips() -> list[dict]:
         clips.append({"path": str(mp4), "name": mp4.stem})
     return clips
 
-
 def _extract_json(text: str) -> dict:
     match = re.search(r"\{.*\}", text, re.DOTALL)
     return json.loads(match.group(0) if match else text)
-
 
 def generate_countdown_script(clips: list[dict]) -> dict:
     clip_list = "\n".join(f"- Index {i}: {c['name']}" for i, c in enumerate(clips))
@@ -70,11 +65,12 @@ Return ONLY valid JSON with:
    - "rank": integer ({len(clips)} down to 1)
    - "voiceover": 1-2 short energetic sentences introducing the clip (e.g. "Coming in at number {len(clips)}, watch what happens when...")
 """
-    # 1. Try Gemini first
-    if os.environ.get("GOOGLE_API_KEY"):
+    # 1. Try Gemini first (automatically handles AQ. Vertex Express keys & AIza keys)
+    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+    if api_key:
         try:
             print("🤖 Generating countdown script with Gemini...")
-            client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+            client = genai.Client(api_key=api_key, vertexai=api_key.startswith("AQ."))
             resp = client.models.generate_content(
                 model="gemini-2.5-flash",
                 contents=prompt,
@@ -120,11 +116,9 @@ Return ONLY valid JSON with:
 
     raise RuntimeError("Gemini, Groq, and Cloudflare all failed to generate the countdown script.")
 
-
 async def tts_to_file(text: str, out_mp3: Path) -> None:
     communicate = edge_tts.Communicate(text, VOICE, rate="+8%")
     await communicate.save(str(out_mp3))
-
 
 def render_ranked_segment(clip_path: str, vo_mp3: Path, rank: int, out_mp4: Path) -> None:
     filter_complex = (
@@ -145,7 +139,6 @@ def render_ranked_segment(clip_path: str, vo_mp3: Path, rank: int, out_mp4: Path
         "-c:a", "aac", "-b:a", "192k",
         str(out_mp4),
     ])
-
 
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     creds = Credentials(
@@ -176,13 +169,13 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
         _, response = req.next_chunk()
     return response["id"]
 
-
 def run_clipper(urls: list[str], clips_per_url: int, provider_args: list[str]) -> list[dict]:
     cmd = [
         sys.executable, "main.py",
         "--url", *urls,
         "--clips", str(clips_per_url),
         "--ratio", "16:9",
+        "--source-height", "1080",
         "--use-dlp-subs",
         "--whisper-model", "small",
         "--no-broll",
@@ -198,7 +191,6 @@ def run_clipper(urls: list[str], clips_per_url: int, provider_args: list[str]) -
     except subprocess.CalledProcessError as e:
         print(f"⚠️ main.py exited with status {e.returncode}")
     return collect_clips()
-
 
 def main():
     urls = pop_urls(max_urls=3)
@@ -258,7 +250,6 @@ def main():
 
     vid_id = upload_to_youtube(FINAL_VIDEO, plan["youtube_title"], plan["youtube_description"])
     print(f"✅ Uploaded Top {len(segments)} Compilation: https://youtu.be{vid_id}")
-
 
 if __name__ == "__main__":
     main()
