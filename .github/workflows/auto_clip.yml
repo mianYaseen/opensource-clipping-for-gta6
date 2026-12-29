@@ -30,9 +30,10 @@ jobs:
           pip install -U -r requirements.txt
           pip install -U "yt-dlp[default]" edge-tts google-genai google-api-python-client google-auth-oauthlib
 
-      - name: Extract clips, add Top 10 voiceover and upload
+            - name: Extract clips, add Top 10 voiceover and upload
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
