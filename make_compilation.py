@@ -114,30 +114,29 @@ def download_source_videos(urls: list[str]) -> list[dict]:
 
 
 def ask_ai_json(prompt: str) -> dict:
+    # 1. Try Groq first
     if os.environ.get("GROQ_API_KEY"):
-        try:
-            print("⚡ Selecting viral moments & writing countdown with Groq...")
-            gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
-            chat = gclient.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-                temperature=0.7,
-            )
-            return _extract_json(chat.choices[0].message.content)
-        except Exception as e:
-            print(f"⚠️ Groq failed ({e}), trying Cloudflare Workers AI...")
+        for groq_model in ["llama-3.1-8b-instant", "openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct"]:
+            try:
+                print(f"⚡ Selecting viral moments & writing countdown with Groq ({groq_model})...")
+                gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
+                chat = gclient.chat.completions.create(
+                    model=groq_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    response_format={"type": "json_object"},
+                    temperature=0.7,
+                )
+                return _extract_json(chat.choices[0].message.content)
+            except Exception as e:
+                print(f"⚠️ Groq {groq_model} failed ({e}), trying next...")
 
+    # 2. Fallback to Cloudflare Workers AI
     cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
     if cf_account and cf_token:
         try:
             print("☁️ Selecting viral moments & writing countdown with Cloudflare AI...")
-            cf_url = (
-                "https://cloudflare.com"
-                + cf_account
-                + "/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-            )
+            cf_url = f"https://cloudflare.com{cf_account}/ai/run/@cf/meta/llama-3.1-8b-instruct"
             r = requests.post(
                 cf_url,
                 headers={"Authorization": f"Bearer {cf_token}"},
@@ -154,10 +153,11 @@ def ask_ai_json(prompt: str) -> dict:
         except Exception as e:
             print(f"⚠️ Cloudflare failed ({e}), trying Gemini...")
 
+    # 3. Fallback to Gemini Developer API
     api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
     if api_key:
         print("🤖 Selecting viral moments & writing countdown with Gemini...")
-        client = genai.Client(api_key=api_key, vertexai=api_key.startswith("AQ."))
+        client = genai.Client(api_key=api_key, vertexai=False)
         resp = client.models.generate_content(
             model="gemini-2.5-flash",
             contents=prompt,
@@ -226,8 +226,9 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
 
 
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
-    token_url = "https://oauth2." + "https://googleapis.com"
-    scope_url = "https://www." + "https://googleapis.com"
+    token_url = "https://googleapis.com"
+    scope_url = "https://googleapis.com"
+
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
