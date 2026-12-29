@@ -233,8 +233,9 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
     ])
 
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
-    token_url = "https://oauth2." + "https://googleapis.com"
-    scope_url = "https://www." + "https://googleapis.com"
+    token_url = "https://googleapis.com"
+    scope_url = "https://googleapis.com"
+
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
@@ -244,8 +245,9 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
         scopes=[scope_url],
     )
     youtube = build("youtube", "v3", credentials=creds)
-        body = {
+    body = {
         "snippet": {
+
             "title": title[:95],
             "description": description,
             "tags": ["GTA 6", "Gaming", "Viral Moments", "Top 10", "Gameplay"],
