@@ -1,11 +1,13 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import edge_tts
+import requests
 from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -48,6 +50,11 @@ def collect_clips() -> list[dict]:
     return clips
 
 
+def _extract_json(text: str) -> dict:
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    return json.loads(match.group(0) if match else text)
+
+
 def generate_countdown_script(clips: list[dict]) -> dict:
     clip_list = "\n".join(f"- Index {i}: {c['name']}" for i, c in enumerate(clips))
     prompt = f"""
@@ -73,22 +80,45 @@ Return ONLY valid JSON with:
                 contents=prompt,
                 config={"response_mime_type": "application/json"},
             )
-            return json.loads(resp.text)
+            return _extract_json(resp.text)
         except Exception as e:
-            print(f"⚠️ Gemini countdown failed ({e}), switching to Groq backup...")
+            print(f"⚠️ Gemini countdown failed ({e}), trying Groq backup...")
 
     # 2. Fallback to Groq
     if os.environ.get("GROQ_API_KEY"):
-        print("⚡ Generating countdown script with Groq backup...")
-        gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
-        chat = gclient.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-        )
-        return json.loads(chat.choices[0].message.content)
+        try:
+            print("⚡ Generating countdown script with Groq backup...")
+            gclient = Groq(api_key=os.environ["GROQ_API_KEY"])
+            chat = gclient.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+            )
+            return _extract_json(chat.choices[0].message.content)
+        except Exception as e:
+            print(f"⚠️ Groq countdown failed ({e}), trying Cloudflare Workers AI backup...")
 
-    raise RuntimeError("Both Gemini and Groq failed to generate the countdown script.")
+    # 3. Fallback to Cloudflare Workers AI
+    cf_account = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+    cf_token = os.environ.get("CLOUDFLARE_API_TOKEN")
+    if cf_account and cf_token:
+        print("☁️ Generating countdown script with Cloudflare Workers AI backup...")
+        r = requests.post(
+            f"https://cloudflare.com{cf_account}/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            headers={"Authorization": f"Bearer {cf_token}"},
+            json={
+                "messages": [
+                    {"role": "system", "content": "Respond only with valid JSON."},
+                    {"role": "user", "content": prompt},
+                ]
+            },
+            timeout=120,
+        )
+        r.raise_for_status()
+        raw_reply = r.json()["result"]["response"]
+        return _extract_json(raw_reply)
+
+    raise RuntimeError("Gemini, Groq, and Cloudflare all failed to generate the countdown script.")
 
 
 async def tts_to_file(text: str, out_mp3: Path) -> None:
@@ -184,7 +214,7 @@ def main():
         "--gemini-model", "gemini-2.5-flash",
     ])
 
-    # 2. Backup attempt: Groq via LiteLLM if Gemini produced 0 clips
+    # 2. Backup 1: Groq via LiteLLM if Gemini produced 0 clips
     if not clips and os.environ.get("GROQ_API_KEY"):
         print("⚡ Gemini produced 0 clips — retrying with Groq backup provider...")
         clips = run_clipper(urls, clips_per_url, [
@@ -192,9 +222,17 @@ def main():
             "--litellm-model", "groq/llama-3.3-70b-versatile",
         ])
 
+    # 3. Backup 2: Cloudflare Workers AI via LiteLLM if Groq also produced 0 clips
+    if not clips and os.environ.get("CLOUDFLARE_ACCOUNT_ID") and os.environ.get("CLOUDFLARE_API_TOKEN"):
+        print("☁️ Groq produced 0 clips — retrying with Cloudflare Workers AI backup...")
+        clips = run_clipper(urls, clips_per_url, [
+            "--ai-provider", "litellm",
+            "--litellm-model", "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        ])
+
     clips = clips[:10]
     if not clips:
-        raise RuntimeError("No clips were rendered by either Gemini or Groq!")
+        raise RuntimeError("No clips were rendered by Gemini, Groq, or Cloudflare!")
 
     plan = generate_countdown_script(clips)
     work = Path("compilation_work")
