@@ -20,6 +20,16 @@ class GeminiProvider:
         from google.genai import types
 
         cfg = self.cfg
+        is_aq_key = str(cfg.api_key_gemini or "").startswith("AQ.")
+        if is_aq_key:
+            return genai.Client(
+                api_key=cfg.api_key_gemini,
+                vertexai=True,
+                http_options=types.HttpOptions(
+                    timeout=self.timeout_ms if timeout_ms is None else timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
         return genai.Client(
             api_key=cfg.api_key_gemini,
             vertexai=False,
@@ -138,7 +148,7 @@ def _gemini_schema(value):
                 result.update(minimum=min(item), maximum=max(item))
         elif key == "type" and isinstance(item, str):
             result[key] = item.upper()
-        elif key == "properties" and isinstance(item, dict):
+        elif key in "properties" and isinstance(item, dict):
             result[key] = {name: _gemini_schema(field) for name, field in item.items()}
         elif key in {"items", "anyOf", "oneOf", "allOf"}:
             result[key] = _gemini_schema(item)
