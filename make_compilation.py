@@ -141,6 +141,8 @@ def main():
         "--clips", str(clips_per_url),
         "--ratio", "16:9",
         "--use-dlp-subs",
+        "--whisper-model", "small",
+        "--gemini-model", "gemini-2.5-flash",
         "--no-broll",
         "--cleanup-source",
     ]
