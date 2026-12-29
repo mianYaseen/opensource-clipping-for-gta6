@@ -233,8 +233,9 @@ def render_ranked_segment(src_path: str, start_sec: float, dur_sec: float, vo_mp
     ])
 
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
-    token_url = "https://googleapis.com"
-    scope_url = "https://googleapis.com"
+    token_url = "https://" + "https://googleapis.com"
+    scope_url = "https://" + "https://googleapis.com"
+
 
     creds = Credentials(
         token=None,
