@@ -173,7 +173,7 @@ def ask_ai_json(prompt: str) -> dict:
         print("🤖 Selecting moments with Gemini...")
         client = genai.Client(api_key=api_key, vertexai=False)
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config={"response_mime_type": "application/json"},
         )
